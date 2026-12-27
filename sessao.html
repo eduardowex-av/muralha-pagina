@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<!-- Sem conexão com servidor nenhum: o navegador recusa qualquer envio. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Muralha · Sessão em grupo</title>
+<style>
+  :root { --bg:#F7F3EA; --card:#fff; --border:#D8CFBD; --accent:#2F5D50; --soft:#DDE5DB; --text:#1F1D1A; --muted:#6B655B; --bad:#A63D2F; --rest:#B7791F; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--text);
+         font-family:"Segoe UI", system-ui, sans-serif; display:grid; padding:16px;
+         grid-template-columns:minmax(0, 480px); justify-content:center; align-content:start; }
+  main { width:100%; min-width:0; background:var(--card); border:1px solid var(--border); border-radius:20px; padding:22px; }
+  h1 { margin:0 0 4px; font-weight:400; font-size:26px; }
+  .sub { margin:0 0 14px; color:var(--muted); overflow-wrap:anywhere; }
+  label { display:block; font-size:14px; margin:14px 0 6px; color:var(--muted); }
+  textarea { width:100%; font:inherit; font-size:16px; padding:12px 14px; border-radius:12px; border:1px solid var(--border); background:#fff; color:inherit; min-height:76px; resize:vertical; overflow-wrap:anywhere; }
+  textarea:focus, button:focus-visible, a:focus-visible { outline:2px solid var(--accent); border-color:transparent; }
+  button { font:inherit; cursor:pointer; }
+  .btn { display:block; margin-top:10px; width:100%; padding:13px; border:1px solid var(--border); border-radius:12px; background:#fff; color:inherit; font-weight:700; font-size:16px; text-align:center; text-decoration:none; }
+  .go { border-color:var(--accent); background:var(--accent); color:#fff; }
+  .clock { margin:16px 0; padding:22px 16px; border-radius:14px; background:var(--soft); text-align:center; }
+  .phase { font-weight:700; color:var(--accent); }
+  .rest .phase { color:var(--rest); }
+  .time { font-size:56px; line-height:1.15; font-variant-numeric:tabular-nums; }
+  .bar { height:12px; border-radius:6px; background:#fff; margin-top:12px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--accent); }
+  .rest .bar i { background:var(--rest); }
+  .msg { margin-top:10px; min-height:20px; font-size:14px; }
+  .bad { color:var(--bad); }
+  .note { font-size:13px; color:var(--muted); line-height:1.5; }
+  details { margin-top:18px; font-size:14px; line-height:1.5; }
+  summary { cursor:pointer; font-weight:600; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🧱 Sessão em grupo</h1>
+
+  <div id="paste">
+    <p class="sub">Todo mundo foca no mesmo horário, com o mesmo cronômetro.</p>
+    <label for="in">Convite que mandaram no grupo</label>
+    <textarea id="in" placeholder="Cole aqui a mensagem (o convite começa com MG1.)"></textarea>
+    <button class="btn go" id="open">Abrir</button>
+  </div>
+
+  <div id="room" hidden>
+    <p class="sub" id="when"></p>
+    <div class="clock" id="clock">
+      <div class="phase" id="phase"></div>
+      <div class="time" id="time"></div>
+      <div class="note" id="next"></div>
+      <div class="bar"><i id="bar"></i></div>
+    </div>
+    <a class="btn go" id="call" target="_blank" rel="noopener noreferrer" hidden></a>
+    <button class="btn" id="copy">Copiar o convite para o Muralha</button>
+  </div>
+  <div class="msg" id="msg" role="status"></div>
+
+  <details>
+    <summary>Como entrar com o Muralha</summary>
+    <p>No computador: copie o convite, abra o Muralha em <b>Agenda, aba Hoje</b>, clique em <b>Em grupo</b> e
+      depois em <b>Entrar com convite</b>. Na hora marcada, a muralha sobe sozinha.</p>
+    <p>Quem não tem o Muralha pode acompanhar por este cronômetro.</p>
+  </details>
+  <p class="note">Esta página não tem servidor e não sabe quem abriu. O cronômetro usa o relógio deste aparelho.</p>
+</main>
+
+<script>
+// Mesmas regras do Muralha (lib/models/group_session.dart):
+//   convite = "MG1." + base64url(JSON)
+//   JSON: v versão, i id, t início (ms), m minutos OU f/b/c (Pomodoro: foco,
+//   intervalo, blocos), l link da chamada, n apelido de quem marcou.
+const $ = (id) => document.getElementById(id);
+const dec = new TextDecoder('utf-8', { fatal: true });
+const HOSTS = ['meet.google.com', 'zoom.us', 'teams.microsoft.com', 'teams.live.com',
+  'discord.gg', 'discord.com', 'meet.jit.si', 'whereby.com', 'call.whatsapp.com'];
+const MIN = 60000;
+
+const int = (v, a, b) => Number.isInteger(v) && v >= a && v <= b;
+
+// Link da chamada: só https e só das chamadas conhecidas. null = não serve.
+function cleanLink(v) {
+  if (typeof v !== 'string' || v.length > 300) return null;
+  if (!/^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9\/._~?=&%+#@!,;:-]*)?$/.test(v)) return null;
+  let u;
+  try { u = new URL(v); } catch { return null; }
+  if (u.protocol !== 'https:' || u.username || u.password || u.port || u.pathname.length < 2) return null;
+  return HOSTS.some((d) => u.hostname === d || u.hostname.endsWith('.' + d)) ? u : null;
+}
+
+// Um convite inválido em qualquer campo é recusado inteiro. null = recusado.
+function read(text) {
+  const m = /(?:^|[^A-Za-z0-9_-])(MG1\.([A-Za-z0-9_-]{20,1200}))/.exec(text);
+  if (!m) return null;
+  let j;
+  try {
+    const s = m[2].replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(s + '==='.slice((s.length + 3) % 4));
+    j = JSON.parse(dec.decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+  } catch { return null; }
+  if (!j || typeof j !== 'object' || j.v !== 1) return null;
+  if (typeof j.i !== 'string' || !/^[A-Za-z0-9_-]{1,24}$/.test(j.i)) return null;
+  if (!int(j.t, 1577836800000, 4102444800000)) return null;
+  const pomo = j.f != null;
+  if (pomo && !(int(j.f, 5, 180) && int(j.b, 1, 60) && int(j.c, 1, 12))) return null;
+  const minutes = pomo ? j.f * j.c + j.b * (j.c - 1) : j.m;
+  if (!int(minutes, 10, 360)) return null;
+  const link = j.l == null ? null : cleanLink(j.l);
+  if (j.l != null && !link) return null;
+  if (j.n != null && (typeof j.n !== 'string' || !j.n.trim() || j.n.length > 20 ||
+      /[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/.test(j.n))) return null;
+  return { code: m[1], start: j.t, end: j.t + minutes * MIN, minutes, link, host: j.n ?? null,
+    pomo: pomo ? { f: j.f, b: j.b, c: j.c } : null };
+}
+
+// A fase no instante t (as mesmas contas de Pomodoro.phaseAt no app).
+function phaseAt(s, t) {
+  if (t < s.start) return { kind: 'before', from: null, to: s.start };
+  if (t >= s.end) return { kind: 'over' };
+  if (!s.pomo) return { kind: 'focus', from: s.start, to: s.end };
+  const f = s.pomo.f * MIN, all = f + s.pomo.b * MIN;
+  const i = Math.floor((t - s.start) / all);
+  const base = s.start + i * all;
+  const rest = t - base >= f;
+  return { kind: rest ? 'rest' : 'focus', cycle: i + 1,
+    from: rest ? base + f : base, to: rest ? base + all : base + f };
+}
+
+const two = (n) => String(n).padStart(2, '0');
+function clock(ms) {
+  const s = Math.ceil(ms / 1000), h = Math.floor(s / 3600);
+  return (h ? h + ':' + two(Math.floor(s / 60) % 60) : two(Math.floor(s / 60))) + ':' + two(s % 60);
+}
+const hhmm = (t) => { const d = new Date(t); return two(d.getHours()) + ':' + two(d.getMinutes()); };
+function long(ms) {
+  const m = Math.ceil(ms / MIN), d = Math.floor(m / 1440), h = Math.floor(m / 60) % 24;
+  return d ? d + ' d ' + h + ' h' : h + ' h ' + two(m % 60) + ' min';
+}
+
+let room = null;
+
+function draw() {
+  if (!room) return;
+  const now = Date.now(), p = phaseAt(room, now), left = p.to - now;
+  $('clock').className = 'clock' + (p.kind === 'rest' ? ' rest' : '');
+  const cyc = room.pomo ? ' · bloco ' + p.cycle + ' de ' + room.pomo.c : '';
+  let phase, time, next = '';
+  if (p.kind === 'over') {
+    phase = 'Terminou'; time = '🎉'; next = 'Mandaram bem!';
+  } else if (p.kind === 'before') {
+    phase = 'Começa em'; time = left < 3600000 ? clock(left) : long(left);
+  } else {
+    phase = (p.kind === 'rest' ? 'Intervalo' : 'Foco') + cyc; time = clock(left);
+    next = p.kind === 'rest' ? 'O foco volta às ' + hhmm(p.to)
+      : p.to < room.end ? 'Intervalo às ' + hhmm(p.to) : 'Termina às ' + hhmm(p.to);
+  }
+  $('phase').textContent = phase;
+  $('time').textContent = time;
+  $('next').textContent = next;
+  $('bar').parentElement.hidden = !p.from;
+  if (p.from) $('bar').style.width = Math.max(0, Math.min(100, 100 * (now - p.from) / (p.to - p.from))) + '%';
+  $('call').hidden = !room.link || p.kind === 'over';
+  $('copy').hidden = p.kind === 'over';
+  document.title = p.kind === 'over' ? 'Terminou · Muralha' : time + ' · ' + phase;
+}
+
+function say(text, bad) { $('msg').textContent = text; $('msg').className = 'msg' + (bad ? ' bad' : ''); }
+
+function enter(text) {
+  const s = read(text);
+  if (!s) { say('Não achei um convite válido aí. Peça para mandarem de novo.', true); return false; }
+  room = s;
+  $('paste').hidden = true;
+  $('room').hidden = false;
+  const day = new Date(s.start).toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: '2-digit' });
+  $('when').textContent = day + ', das ' + hhmm(s.start) + ' às ' + hhmm(s.end) + '. ' +
+    (s.pomo ? 'Pomodoro ' + s.pomo.f + '/' + s.pomo.b + ', ' + s.pomo.c + (s.pomo.c === 1 ? ' bloco' : ' blocos') : s.minutes + ' min de foco') +
+    '.' + (s.host ? ' Marcada por ' + s.host + '.' : '');
+  if (s.link) { $('call').href = s.link.href; $('call').textContent = 'Entrar na chamada (' + s.link.hostname + ')'; }
+  else { $('call').removeAttribute('href'); }
+  say('');
+  draw();
+  return true;
+}
+
+$('open').onclick = () => enter($('in').value);
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(room.code); say('Copiado. Agora cole no Muralha, em "Entrar com convite".'); }
+  catch { say('Não deu para copiar. O convite é este: ' + room.code, true); }
+};
+const fromHash = () => { const m = /^#s=(.+)$/.exec(location.hash); if (m) enter(m[1]); };
+addEventListener('hashchange', fromHash);
+fromHash();
+setInterval(draw, 500);
+self.MuralhaSessao = { read, phaseAt, cleanLink };
+</script>
+</body>
+</html>
